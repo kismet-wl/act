@@ -43,6 +43,7 @@ type RunContext struct {
 	IntraActionState    map[string]map[string]string
 	ExprEval            ExpressionEvaluator
 	JobContainer        container.ExecutionsEnvironment
+	UserContainer       container.ExecutionsEnvironment // User-specified container (nested in Runner container)
 	ServiceContainers   []container.ExecutionsEnvironment
 	OutputMappings      map[MappableOutput]MappableOutput
 	JobName             string
@@ -93,10 +94,15 @@ func (rc *RunContext) jobContainerName() string {
 	return createContainerName("act", rc.String())
 }
 
+// userContainerName returns the name for the user-specified container
+func (rc *RunContext) userContainerName() string {
+	return createContainerName(rc.jobContainerName(), "user")
+}
+
 // networkName return the name of the network which will be created by `act` automatically for job,
-// only create network if using a service container
+// only create network if using a service container or user container
 func (rc *RunContext) networkName() (string, bool) {
-	if len(rc.Run.Job().Services) > 0 {
+	if len(rc.Run.Job().Services) > 0 || rc.Run.Job().Container() != nil {
 		return fmt.Sprintf("%s-%s-network", rc.jobContainerName(), rc.Run.JobID), true
 	}
 	if rc.Config.ContainerNetworkMode == "" {
@@ -356,6 +362,14 @@ func (rc *RunContext) startJobContainer() common.Executor {
 				return rc.Config.ReuseContainers
 			}
 
+			// Clean up UserContainer first if it exists
+			if rc.UserContainer != nil {
+				logger.Infof("Cleaning up user container for job %s", rc.JobName)
+				if err := rc.UserContainer.Remove().IfNot(reuseJobContainer)(ctx); err != nil {
+					logger.Errorf("Error while cleaning user container: %v", err)
+				}
+			}
+
 			if rc.JobContainer != nil {
 				return rc.JobContainer.Remove().IfNot(reuseJobContainer).
 					Then(container.NewDockerVolumeRemoveExecutor(rc.jobContainerName(), false)).IfNot(reuseJobContainer).
@@ -414,6 +428,36 @@ func (rc *RunContext) startJobContainer() common.Executor {
 			return errors.New("Failed to create job container")
 		}
 
+		// Create UserContainer if user specifies a container image AND runner is not self-hosted
+		// For self-hosted runners with user container, the user container IS the JobContainer
+		runnerImage := rc.runsOnImage(ctx)
+		userImage := rc.containerImage(ctx)
+		if userImage != "" && !strings.EqualFold(runnerImage, "-self-hosted") {
+			logger.Infof("\U0001f680  Start user container image=%s", userImage)
+			rc.UserContainer = container.NewContainer(&container.NewContainerInput{
+				Cmd:            nil,
+				Entrypoint:     []string{"tail", "-f", "/dev/null"},
+				WorkingDir:     ext.ToContainerPath(rc.Config.Workdir),
+				Image:          userImage,
+				Username:       username,
+				Password:       password,
+				Name:           rc.userContainerName(),
+				Env:            envList,
+				Mounts:         mounts,
+				NetworkMode:    jobContainerNetwork, // Use same network as Runner container
+				Binds:          binds,
+				Stdout:         logWriter,
+				Stderr:         logWriter,
+				Privileged:     rc.Config.Privileged,
+				UsernsMode:     rc.Config.UsernsMode,
+				Platform:       rc.Config.ContainerArchitecture,
+				Options:        rc.options(ctx),
+			})
+			if rc.UserContainer == nil {
+				return errors.New("Failed to create user container")
+			}
+		}
+
 		return common.NewPipelineExecutor(
 			rc.pullServicesImages(rc.Config.ForcePull),
 			rc.JobContainer.Pull(rc.Config.ForcePull),
@@ -432,6 +476,30 @@ func (rc *RunContext) startJobContainer() common.Executor {
 				Body: "",
 			}),
 			rc.waitForServiceContainers(),
+			// Copy workdir to JobContainer if:
+			// 1. Not using bind mount (volume mode)
+			// 2. No UserContainer (job doesn't have container: directive)
+			// This ensures jobs without checkout step can access .git directory
+			func(ctx context.Context) error {
+				if !rc.Config.BindWorkdir && rc.UserContainer == nil {
+					ext := container.LinuxContainerEnvironmentExtensions{}
+					containerWorkdir := ext.ToContainerPath(rc.Config.Workdir)
+					logger.Infof("Copying workdir to container (no UserContainer, volume mode)")
+					return rc.JobContainer.CopyDir(containerWorkdir, rc.Config.Workdir+string(filepath.Separator)+".", rc.Config.UseGitIgnore)(ctx)
+				}
+				return nil
+			},
+			// Start UserContainer if it exists
+			func(ctx context.Context) error {
+				if rc.UserContainer != nil {
+					return common.NewPipelineExecutor(
+						rc.UserContainer.Pull(rc.Config.ForcePull),
+						rc.UserContainer.Create(rc.Config.ContainerCapAdd, rc.Config.ContainerCapDrop),
+						rc.UserContainer.Start(false),
+					)(ctx)
+				}
+				return nil
+			},
 		)(ctx)
 	}
 }
@@ -773,11 +841,25 @@ func (rc *RunContext) runsOnPlatformNames(ctx context.Context) []string {
 }
 
 func (rc *RunContext) platformImage(ctx context.Context) string {
-	if containerImage := rc.containerImage(ctx); containerImage != "" {
-		return containerImage
+	runnerImage := rc.runsOnImage(ctx)
+	userImage := rc.containerImage(ctx)
+
+	// When using self-hosted runner:
+	// - Without user container: Use host environment (empty string triggers IsHostEnv)
+	// - With user container: Use user container directly as JobContainer (no separate Runner container)
+	if strings.EqualFold(runnerImage, "-self-hosted") {
+		if userImage != "" {
+			// Use user container as JobContainer for self-hosted runner
+			return userImage
+		}
+		// Will use host environment
+		return runnerImage
 	}
 
-	return rc.runsOnImage(ctx)
+	// For non-self-hosted runners:
+	// - JobContainer = Runner image (with Node.js)
+	// - UserContainer (if specified) will be created separately
+	return runnerImage
 }
 
 func (rc *RunContext) options(ctx context.Context) string {

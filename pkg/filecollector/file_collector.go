@@ -151,7 +151,11 @@ func (fc *FileCollector) CollectFiles(ctx context.Context, submodulePath []strin
 		} else {
 			err = index.ErrEntryNotFound
 		}
-		if err != nil && fc.Ignorer != nil && fc.Ignorer.Match(split, fi.IsDir()) {
+		// Special handling: .git directory and its contents should always be copied
+		// It's the core metadata directory for git repositories and should not be skipped
+		// Check if this path is inside or is the .git directory itself
+		isGitPath := len(split) > 0 && split[0] == ".git"
+		if !isGitPath && err != nil && fc.Ignorer != nil && fc.Ignorer.Match(split, fi.IsDir()) {
 			if fi.IsDir() {
 				if i != nil {
 					ms, err := i.Glob(strings.Join(append(split[len(submodulePath):], "**"), "/"))
@@ -182,6 +186,11 @@ func (fc *FileCollector) CollectFiles(ctx context.Context, submodulePath []strin
 			}
 			return fc.Handler.WriteFile(path, fi, linkName, nil)
 		} else if !fi.Mode().IsRegular() {
+			// For directories, write the directory entry to the tarball
+			// This ensures the directory structure is preserved when extracting
+			if fi.IsDir() {
+				return fc.Handler.WriteFile(path, fi, "", nil)
+			}
 			return nil
 		}
 
